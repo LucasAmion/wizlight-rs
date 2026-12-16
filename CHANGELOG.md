@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] — 2026-12-16
+
 ### Added
 
 - Optional `auto-broadcast` library feature (enabled automatically by `cli`):
@@ -519,7 +521,8 @@ is only reachable by asking for `0.1.0-alpha.1` exactly.
   error explaining that.
 
 [light-modes]: https://docs.pro.wizconnected.com/#light-modes
-[Unreleased]: https://github.com/LucasAmion/wizlight-rs/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/LucasAmion/wizlight-rs/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/LucasAmion/wizlight-rs/releases/tag/v0.1.2
 [0.1.1]: https://github.com/LucasAmion/wizlight-rs/releases/tag/v0.1.1
 [0.1.0]: https://github.com/LucasAmion/wizlight-rs/releases/tag/v0.1.0
 [0.1.0-rc.1]: https://github.com/LucasAmion/wizlight-rs/releases/tag/v0.1.0-rc.1
