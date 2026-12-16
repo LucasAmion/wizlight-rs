@@ -1,11 +1,10 @@
 //! Typed protocol methods and the pilot builder against the mock bulb.
-
-mod common;
+#![cfg(feature = "test-util")]
 
 use std::time::Duration;
 
-use common::mock_bulb::{MockBulb, Personality};
 use serde_json::{Value, json};
+use wizlight::mock::{MockBulb, Personality};
 use wizlight::protocol::{
     BulbClass, Channel, Derivation, Devices, Dimming, Kelvin, KelvinRange, PULSE_SCENE_ID,
     PilotBuilder, PulseDelta, PulseParams, Ratio, Scene, SceneId, Speed,

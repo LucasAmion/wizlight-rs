@@ -2,17 +2,18 @@
 //!
 //! One test per way the exchange can go wrong, because the point of the typed
 //! error is that a caller can tell them apart.
+#![cfg(feature = "test-util")]
 
 mod common;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use common::mock_bulb::{MockBulb, Personality};
 use common::udp::Client;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::net::UdpSocket;
+use wizlight::mock::{MockBulb, Personality};
 use wizlight::{Bulb, Error, PORT, Request, RetryPolicy};
 
 /// Fails fast, so a test that expects a timeout does not spend 1.5 s in it.

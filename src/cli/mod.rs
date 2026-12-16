@@ -35,17 +35,16 @@
 //! named target, and `4` ([`EXIT_TIMEOUT`]) when a bulb was found and then
 //! stopped answering.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::Context as _;
 use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
-use if_addrs::IfAddr;
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until};
@@ -199,7 +198,7 @@ impl Cli {
         let discovery = Discovery::new()
             .system_config(system_config)
             .policy(self.policy());
-        let targets = broadcast_targets(&self.broadcast, local_ipv4_interfaces)?;
+        let targets = broadcast_targets(&self.broadcast, crate::local_broadcast_targets)?;
         tracing::debug!(?targets, "selected discovery targets");
         Ok(targets
             .iter()
@@ -207,73 +206,19 @@ impl Cli {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct InterfaceAddress {
-    ip: Ipv4Addr,
-    netmask: Ipv4Addr,
-    up: bool,
-    point_to_point: bool,
-}
-
-fn local_ipv4_interfaces() -> io::Result<Vec<InterfaceAddress>> {
-    if_addrs::get_if_addrs().map(|interfaces| {
-        interfaces
-            .into_iter()
-            .filter_map(|interface| {
-                let up = interface.is_oper_up();
-                let point_to_point = interface.is_p2p();
-                match interface.addr {
-                    IfAddr::V4(addr) => Some(InterfaceAddress {
-                        ip: addr.ip,
-                        netmask: addr.netmask,
-                        up,
-                        point_to_point,
-                    }),
-                    IfAddr::V6(_) => None,
-                }
-            })
-            .collect()
-    })
-}
-
 fn broadcast_targets<F>(explicit: &[SocketAddr], enumerate: F) -> anyhow::Result<Vec<SocketAddr>>
 where
-    F: FnOnce() -> io::Result<Vec<InterfaceAddress>>,
+    F: FnOnce() -> crate::Result<Vec<SocketAddr>>,
 {
     if !explicit.is_empty() {
         return Ok(explicit.to_vec());
     }
 
-    let interfaces = enumerate().context("could not enumerate local network interfaces")?;
-    let targets: BTreeSet<SocketAddr> = interfaces
-        .into_iter()
-        .filter_map(|interface| {
-            let mask = u32::from(interface.netmask);
-            let host_mask = !mask;
-            let host_bits = host_mask.count_ones();
-            let contiguous = mask.leading_ones() + mask.trailing_zeros() == 32;
-            let viable = interface.up
-                && !interface.point_to_point
-                && !interface.ip.is_loopback()
-                && !interface.ip.is_link_local()
-                && !interface.ip.is_unspecified()
-                && !interface.ip.is_multicast()
-                && interface.ip != Ipv4Addr::BROADCAST
-                && contiguous
-                && (2..32).contains(&host_bits);
-            viable.then(|| {
-                SocketAddr::new(
-                    IpAddr::V4(Ipv4Addr::from(u32::from(interface.ip) | host_mask)),
-                    PORT,
-                )
-            })
-        })
-        .collect();
-
+    let targets = enumerate().context("could not enumerate local network interfaces")?;
     if targets.is_empty() {
         anyhow::bail!("no viable IPv4 network interface found; pass --broadcast ADDRESS")
     }
-    Ok(targets.into_iter().collect())
+    Ok(targets)
 }
 
 /// Parses a number of seconds, which may be fractional.
@@ -1132,61 +1077,19 @@ pub fn run() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{InterfaceAddress, broadcast_targets};
-    use std::io;
-    use std::net::{Ipv4Addr, SocketAddr};
-
-    fn interface(ip: [u8; 4], prefix: u8, up: bool, point_to_point: bool) -> InterfaceAddress {
-        let netmask = match prefix {
-            0 => 0,
-            prefix => u32::MAX << (32 - prefix),
-        };
-        InterfaceAddress {
-            ip: Ipv4Addr::from(ip),
-            netmask: Ipv4Addr::from(netmask),
-            up,
-            point_to_point,
-        }
-    }
-
-    #[test]
-    fn automatic_broadcasts_cover_every_viable_subnet_once() {
-        let interfaces = vec![
-            interface([192, 168, 4, 20], 24, true, false),
-            interface([192, 168, 4, 21], 24, true, false),
-            interface([10, 12, 8, 9], 20, true, false),
-            interface([172, 16, 1, 8], 24, false, false),
-            interface([127, 0, 0, 1], 8, true, false),
-            interface([169, 254, 8, 2], 16, true, false),
-            interface([100, 64, 0, 1], 30, true, true),
-            interface([198, 51, 100, 8], 31, true, false),
-            interface([203, 0, 113, 8], 32, true, false),
-        ];
-
-        let targets = broadcast_targets(&[], || Ok(interfaces)).expect("interfaces enumerate");
-        let expected: Vec<SocketAddr> = ["10.12.15.255:38899", "192.168.4.255:38899"]
-            .into_iter()
-            .map(|addr| addr.parse().expect("a socket address"))
-            .collect();
-        assert_eq!(targets, expected);
-    }
+    use super::broadcast_targets;
+    use std::net::SocketAddr;
 
     #[test]
     fn automatic_broadcasts_fail_without_a_viable_interface() {
-        let interfaces = vec![
-            interface([127, 0, 0, 1], 8, true, false),
-            interface([169, 254, 8, 2], 16, true, false),
-            interface([192, 168, 4, 20], 24, false, false),
-        ];
-
-        let error = broadcast_targets(&[], || Ok(interfaces)).expect_err("no viable interface");
+        let error = broadcast_targets(&[], || Ok(Vec::new())).expect_err("no viable interface");
         assert!(error.to_string().contains("--broadcast"));
     }
 
     #[test]
     fn explicit_broadcasts_bypass_interface_enumeration() {
         let explicit = ["192.168.9.255:38899".parse().expect("a socket address")];
-        let targets = broadcast_targets(&explicit, || -> io::Result<Vec<InterfaceAddress>> {
+        let targets = broadcast_targets(&explicit, || -> crate::Result<Vec<SocketAddr>> {
             panic!("explicit targets must not enumerate interfaces")
         })
         .expect("explicit targets work without enumeration");

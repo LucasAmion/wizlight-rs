@@ -152,6 +152,24 @@ impl Discovery {
         self
     }
 
+    /// Adds every viable local IPv4 subnet's broadcast address as a discovery
+    /// target, falling back to [`BROADCAST`] if local interfaces cannot be
+    /// enumerated or none can carry a broadcast.
+    ///
+    /// On a multi-homed host this reaches every directly attached IPv4 subnet
+    /// instead of relying on the kernel's single default route for
+    /// `255.255.255.255`.
+    #[cfg(feature = "auto-broadcast")]
+    #[must_use]
+    pub fn with_local_broadcasts(mut self) -> Self {
+        let targets = match local_broadcast_targets() {
+            Ok(targets) if !targets.is_empty() => targets,
+            _ => vec![BROADCAST],
+        };
+        self.targets.extend(targets);
+        self
+    }
+
     /// Sets how often the registration is re-broadcast. Default one second, as
     /// the official app does.
     #[must_use]
@@ -448,3 +466,148 @@ pub(crate) fn local_ip_towards(target: SocketAddr) -> Option<IpAddr> {
         ip => Some(ip),
     }
 }
+
+#[cfg(feature = "auto-broadcast")]
+mod auto_broadcast {
+    use std::collections::BTreeSet;
+    use std::io;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    use if_addrs::IfAddr;
+
+    use crate::bulb::PORT;
+    use crate::error::Result;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct InterfaceAddress {
+        ip: Ipv4Addr,
+        netmask: Ipv4Addr,
+        up: bool,
+        point_to_point: bool,
+    }
+
+    fn local_ipv4_interfaces() -> io::Result<Vec<InterfaceAddress>> {
+        if_addrs::get_if_addrs().map(|interfaces| {
+            interfaces
+                .into_iter()
+                .filter_map(|interface| {
+                    let up = interface.is_oper_up();
+                    let point_to_point = interface.is_p2p();
+                    match interface.addr {
+                        IfAddr::V4(addr) => Some(InterfaceAddress {
+                            ip: addr.ip,
+                            netmask: addr.netmask,
+                            up,
+                            point_to_point,
+                        }),
+                        IfAddr::V6(_) => None,
+                    }
+                })
+                .collect()
+        })
+    }
+
+    fn broadcast_targets_from_interfaces(interfaces: &[InterfaceAddress]) -> Vec<SocketAddr> {
+        let targets: BTreeSet<SocketAddr> = interfaces
+            .iter()
+            .filter_map(|interface| {
+                let mask = u32::from(interface.netmask);
+                let host_mask = !mask;
+                let host_bits = host_mask.count_ones();
+                let contiguous = mask.leading_ones() + mask.trailing_zeros() == 32;
+                let viable = interface.up
+                    && !interface.point_to_point
+                    && !interface.ip.is_loopback()
+                    && !interface.ip.is_link_local()
+                    && !interface.ip.is_unspecified()
+                    && !interface.ip.is_multicast()
+                    && interface.ip != Ipv4Addr::BROADCAST
+                    && contiguous
+                    && (2..32).contains(&host_bits);
+                viable.then(|| {
+                    SocketAddr::new(
+                        IpAddr::V4(Ipv4Addr::from(u32::from(interface.ip) | host_mask)),
+                        PORT,
+                    )
+                })
+            })
+            .collect();
+
+        targets.into_iter().collect()
+    }
+
+    /// Derives one UDP broadcast address on [`PORT`] for every viable local
+    /// IPv4 subnet, sorted and deduplicated.
+    ///
+    /// Excludes interfaces that are down, point-to-point, loopback, link-local
+    /// (`169.254.0.0/16`), unspecified, multicast, or lack a contiguous subnet
+    /// mask with host addresses (`/31` and `/32`).
+    ///
+    /// Returns an empty list if no viable IPv4 interface is present; callers
+    /// that want a best-effort fallback can fall back to [`BROADCAST`](super::BROADCAST)
+    /// or use [`Discovery::with_local_broadcasts`](super::Discovery::with_local_broadcasts).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`](crate::Error::Io) if local network interfaces
+    /// cannot be enumerated.
+    pub fn local_broadcast_targets() -> Result<Vec<SocketAddr>> {
+        let interfaces = local_ipv4_interfaces()?;
+        Ok(broadcast_targets_from_interfaces(&interfaces))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{InterfaceAddress, broadcast_targets_from_interfaces};
+        use std::net::{Ipv4Addr, SocketAddr};
+
+        fn interface(ip: [u8; 4], prefix: u8, up: bool, point_to_point: bool) -> InterfaceAddress {
+            let netmask = match prefix {
+                0 => 0,
+                prefix => u32::MAX << (32 - prefix),
+            };
+            InterfaceAddress {
+                ip: Ipv4Addr::from(ip),
+                netmask: Ipv4Addr::from(netmask),
+                up,
+                point_to_point,
+            }
+        }
+
+        #[test]
+        fn automatic_broadcasts_cover_every_viable_subnet_once() {
+            let interfaces = vec![
+                interface([192, 168, 4, 20], 24, true, false),
+                interface([192, 168, 4, 21], 24, true, false),
+                interface([10, 12, 8, 9], 20, true, false),
+                interface([172, 16, 1, 8], 24, false, false),
+                interface([127, 0, 0, 1], 8, true, false),
+                interface([169, 254, 8, 2], 16, true, false),
+                interface([100, 64, 0, 1], 30, true, true),
+                interface([198, 51, 100, 8], 31, true, false),
+                interface([203, 0, 113, 8], 32, true, false),
+            ];
+
+            let targets = broadcast_targets_from_interfaces(&interfaces);
+            let expected: Vec<SocketAddr> = ["10.12.15.255:38899", "192.168.4.255:38899"]
+                .into_iter()
+                .map(|addr| addr.parse().expect("a socket address"))
+                .collect();
+            assert_eq!(targets, expected);
+        }
+
+        #[test]
+        fn automatic_broadcasts_return_empty_without_a_viable_interface() {
+            let interfaces = vec![
+                interface([127, 0, 0, 1], 8, true, false),
+                interface([169, 254, 8, 2], 16, true, false),
+                interface([192, 168, 4, 20], 24, false, false),
+            ];
+
+            assert!(broadcast_targets_from_interfaces(&interfaces).is_empty());
+        }
+    }
+}
+
+#[cfg(feature = "auto-broadcast")]
+pub use auto_broadcast::local_broadcast_targets;

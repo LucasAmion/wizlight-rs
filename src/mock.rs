@@ -1,8 +1,27 @@
-//! An in-process UDP bulb emulator.
+//! An in-process UDP bulb emulator (feature `test-util`).
 //!
-//! Speaks the real WiZ protocol on an ephemeral port so the whole test suite can
+//! Speaks the real WiZ protocol on an ephemeral port so integration tests can
 //! run on any machine, on all three CI platforms, with no hardware and no fixed
-//! ports.
+//! ports:
+//!
+//! ```
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), wizlight::Error> {
+//! use wizlight::Bulb;
+//! use wizlight::mock::{MockBulb, Personality};
+//!
+//! let mock = MockBulb::builder()
+//!     .personality(Personality::rgb())
+//!     .mac("9877d5230f0a")
+//!     .start()
+//!     .await;
+//!
+//! let bulb = Bulb::connect_to(mock.addr()).await?;
+//! let sys = bulb.get_system_config().await?;
+//! assert_eq!(sys.module_name.as_deref(), Some("ESP25_SHRGB_01"));
+//! # Ok(())
+//! # }
+//! ```
 //!
 //! # Fidelity
 //!
@@ -106,16 +125,16 @@ use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
 
 /// The port real bulbs push `syncPilot` updates to.
-pub const PUSH_PORT: u16 = 38900;
+pub const PUSH_PORT: u16 = crate::PUSH_PORT;
 /// The port real bulbs listen on.
-pub const BULB_PORT: u16 = 38899;
+pub const BULB_PORT: u16 = crate::PORT;
 
 /// A model of bulb, with the config responses that model actually returns.
 ///
 /// The RGB personality is our own capture; the others are lifted from
 /// `pywizlight`'s recorded device dumps, so the harness can play hardware we do
 /// not own.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Personality {
     /// `moduleName` as reported by `getSystemConfig`, or empty on firmware too
     /// old to report one.
@@ -260,6 +279,7 @@ impl Personality {
 }
 
 /// Builds a [`MockBulb`].
+#[derive(Debug)]
 pub struct MockBulbBuilder {
     personality: Personality,
     mac: String,
@@ -271,12 +291,14 @@ pub struct MockBulbBuilder {
 
 impl MockBulbBuilder {
     /// Chooses the model this bulb pretends to be.
+    #[must_use]
     pub fn personality(mut self, personality: Personality) -> Self {
         self.personality = personality;
         self
     }
 
     /// Overrides the MAC, which is how discovery de-duplicates bulbs.
+    #[must_use]
     pub fn mac(mut self, mac: &str) -> Self {
         self.mac = mac.to_owned();
         self
@@ -284,6 +306,7 @@ impl MockBulbBuilder {
 
     /// Binds a fixed port instead of an ephemeral one. Only worth doing for
     /// discovery tests, which need the real 38899.
+    #[must_use]
     pub fn port(mut self, port: u16) -> Self {
         self.port = port;
         self
@@ -291,12 +314,14 @@ impl MockBulbBuilder {
 
     /// Sends push updates somewhere other than the real 38900, so push tests
     /// can bind an ephemeral port and run in parallel.
+    #[must_use]
     pub fn push_port(mut self, port: u16) -> Self {
         self.push_port = port;
         self
     }
 
     /// Replaces the initial `getPilot` state.
+    #[must_use]
     pub fn pilot(mut self, pilot: Value) -> Self {
         self.pilot = Some(pilot);
         self
@@ -308,6 +333,7 @@ impl MockBulbBuilder {
     /// into it from the WiZ app — playing it is not required — and the slots
     /// fill in order. A bulb whose owner has never made one refuses all ten,
     /// which is the default here.
+    #[must_use]
     pub fn custom_modes(mut self, count: u8) -> Self {
         self.custom_modes = count;
         self
@@ -369,6 +395,15 @@ pub struct MockBulb {
     mac: String,
     shared: Arc<Shared>,
     task: JoinHandle<()>,
+}
+
+impl std::fmt::Debug for MockBulb {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MockBulb")
+            .field("addr", &self.addr)
+            .field("mac", &self.mac)
+            .finish_non_exhaustive()
+    }
 }
 
 impl MockBulb {

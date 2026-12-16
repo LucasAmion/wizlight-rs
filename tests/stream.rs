@@ -1,12 +1,11 @@
 //! The rate-limited, fire-and-forget `Bulb::stream` path.
-
-mod common;
+#![cfg(feature = "test-util")]
 
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use common::mock_bulb::MockBulb;
 use serde_json::Value;
+use wizlight::mock::MockBulb;
 use wizlight::{
     Bulb, DEFAULT_STREAM_INTERVAL, Dimming, PilotBuilder, StreamConfig, StreamCounters,
 };

@@ -310,21 +310,15 @@ fn human_field(field: &str, value: Option<&Value>) -> String {
 }
 
 #[cfg(test)]
-#[allow(dead_code)]
-#[path = "../../tests/common/mock_bulb.rs"]
-pub(super) mod mock_bulb;
-
-#[cfg(test)]
 mod tests {
     use std::time::Duration;
 
     use crate::Bulb;
+    use crate::mock::MockBulb;
     use clap::Parser as _;
     use tokio::net::UdpSocket;
 
     use super::*;
-
-    use super::mock_bulb::MockBulb;
 
     fn loopback(port: u16) -> SocketAddr {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)

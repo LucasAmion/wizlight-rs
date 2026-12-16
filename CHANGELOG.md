@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Optional `auto-broadcast` library feature (enabled automatically by `cli`):
+  exposes `wizlight::local_broadcast_targets()` and
+  `Discovery::with_local_broadcasts()` to derive per-subnet broadcast addresses
+  from viable local IPv4 network interfaces via `if-addrs`.
+- Optional `test-util` library feature: exposes the hardware-faithful
+  in-process UDP bulb emulator (`wizlight::mock::{MockBulb, MockBulbBuilder,
+  Personality}`) with zero additional runtime dependencies so downstream crates
+  can write integration tests without duplicating mock UDP servers.
+
 ## [0.1.1] — 2026-11-24
 
 ### Added

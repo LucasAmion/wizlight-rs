@@ -2,14 +2,15 @@
 //!
 //! The harness is only useful if it behaves like the hardware, so its quirks are
 //! pinned here — particularly the ones that are easy to "fix" by accident.
+#![cfg(feature = "test-util")]
 
 mod common;
 
 use std::time::Duration;
 
-use common::mock_bulb::{MockBulb, Personality};
 use common::udp::{Client, PushListener, REPLY_TIMEOUT};
 use serde_json::{Value, json};
+use wizlight::mock::{MockBulb, Personality};
 
 fn get_pilot() -> Value {
     json!({"method": "getPilot", "params": {}})

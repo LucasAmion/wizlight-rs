@@ -1350,8 +1350,8 @@ mod tests {
     use clap::Parser as _;
     use serde_json::{Value, json};
 
-    use super::super::watch::mock_bulb::MockBulb;
     use super::*;
+    use crate::mock::MockBulb;
 
     #[test]
     fn rate_steps_spans_configured_range_deterministically() {
