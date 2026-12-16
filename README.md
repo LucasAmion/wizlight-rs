@@ -54,6 +54,16 @@ wizlight = { version = "0.1", default-features = false }
 that `cargo install wizlight` produces a working binary, and it pulls in `clap`,
 `anyhow` and `tracing-subscriber`. Library consumers do not want any of those.
 
+Optional library features:
+
+- **`auto-broadcast`** — exposes `wizlight::local_broadcast_targets()` and
+  `Discovery::with_local_broadcasts()`, deriving one broadcast address per
+  viable local IPv4 subnet via `if-addrs` (enabled automatically by `cli`).
+- **`test-util`** — exposes `wizlight::mock` (`MockBulb`, `Personality`), an
+  in-process UDP bulb emulator modelling measured firmware behaviour across
+  RGB, tunable-white, dimmable-white, socket, fan, and dual-head devices for
+  integration tests without real hardware.
+
 ```rust,no_run
 use std::net::{IpAddr, Ipv4Addr};
 

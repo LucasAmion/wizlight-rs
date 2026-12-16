@@ -1,14 +1,13 @@
 //! The shared `syncPilot` and `firstBeat` listener.
-
-mod common;
+#![cfg(feature = "test-util")]
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-use common::mock_bulb::MockBulb;
 use serde_json::json;
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
+use wizlight::mock::MockBulb;
 use wizlight::{
     Discovery, Error, PUSH_KEEPALIVE_INTERVAL, PushEvent, PushManager, PushUnavailable,
 };

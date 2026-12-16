@@ -3,16 +3,17 @@
 //! The mocks bind ephemeral ports, so instead of broadcasting these tests name
 //! each one as a target. That exercises everything except the broadcast address
 //! itself, which nothing but hardware can confirm.
+#![cfg(feature = "test-util")]
 
 mod common;
 
 use std::time::Duration;
 
-use common::mock_bulb::MockBulb;
 use common::udp::Responder;
 use futures_util::StreamExt;
 use serde_json::Value;
 use tokio::time::timeout;
+use wizlight::mock::MockBulb;
 use wizlight::{BROADCAST, DEFAULT_INTERVAL, DEFAULT_WAIT, Discovery, PORT, RetryPolicy};
 
 /// Long enough for a loopback round trip on a loaded CI runner, short enough

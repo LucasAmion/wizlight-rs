@@ -13,7 +13,12 @@ pub mod protocol;
 #[cfg(feature = "cli")]
 pub mod cli;
 
+#[cfg(any(test, feature = "test-util"))]
+pub mod mock;
+
 pub use bulb::{Bulb, PORT};
+#[cfg(feature = "auto-broadcast")]
+pub use discovery::local_broadcast_targets;
 pub use discovery::{
     BROADCAST, DEFAULT_INTERVAL, DEFAULT_WAIT, Discovered, Discovery, DiscoveryStream,
 };

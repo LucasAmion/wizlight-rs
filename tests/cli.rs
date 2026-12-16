@@ -1,6 +1,4 @@
-#![cfg(feature = "cli")]
-
-mod common;
+#![cfg(all(feature = "cli", feature = "test-util"))]
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
@@ -8,10 +6,10 @@ use std::process::{Command as Proc, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use clap::{CommandFactory, Parser};
-use common::mock_bulb::{MockBulb, Personality};
 use insta::{assert_json_snapshot, assert_snapshot};
 use serde_json::{Value, json};
 use wizlight::cli::{Cli, Command, Target, render_failure};
+use wizlight::mock::{MockBulb, Personality};
 use wizlight::{DEFAULT_WAIT, RetryPolicy, Scene};
 
 /// Runs the real binary, which is the only way to observe an exit code.

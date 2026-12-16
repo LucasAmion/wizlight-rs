@@ -34,13 +34,17 @@ all-features = true
 
 [features]
 default = ["cli"]
+# Derives per-subnet broadcast addresses from local IPv4 network interfaces.
+auto-broadcast = ["dep:if-addrs"]
+# Exposes the hardware-faithful UDP bulb emulator (`wizlight::mock`) for tests.
+test-util = []
 # The CLI is a default feature so that `cargo install wizlight` just works.
 # Library consumers should depend on this crate with `default-features = false`.
 cli = [
+    "auto-broadcast",
     "dep:clap",
     "dep:clap_complete",
     "dep:anyhow",
-    "dep:if-addrs",
     "dep:tracing",
     "dep:tracing-subscriber",
     "tokio/rt-multi-thread",
