@@ -2,20 +2,47 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context as _;
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, watch};
-use tokio::task::JoinSet;
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use super::{Cli, Target, target};
-use crate::{PUSH_PORT, Pilot, PushEvent, PushManager, PushSubscription};
+use crate::{Error, PUSH_PORT, Pilot, PushEvent, PushManager, PushSubscription, PushUnavailable};
 
 const PILOT_FIELDS: &[&str] = &[
     "state", "r", "g", "b", "c", "w", "dimming", "temp", "sceneId", "effect", "speed", "ratio",
     "devices", "rssi", "src",
 ];
+
+/// Debounce window covering a bulb's measured ~30 s / 5 s `firstBeat` boot burst.
+const FIRST_BEAT_DEBOUNCE: Duration = Duration::from_secs(35);
+
+enum WatchedEvent {
+    SyncPilot {
+        label: String,
+        pilot: Pilot,
+    },
+    FirstBeat {
+        label: String,
+        addr: SocketAddr,
+        mac: String,
+    },
+    WorkerStopped {
+        label: String,
+        error: Option<anyhow::Error>,
+    },
+}
+
+struct WatchedEntry {
+    addr: SocketAddr,
+    last_first_beat: Option<Instant>,
+    stop: watch::Sender<bool>,
+    task: JoinHandle<anyhow::Result<()>>,
+}
 
 pub(super) async fn run(cli: &Cli, selection: &Target) -> anyhow::Result<()> {
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), PUSH_PORT);
@@ -48,22 +75,40 @@ where
     W: io::Write,
     F: Future<Output = io::Result<()>>,
 {
+    run_with_debounce(
+        cli,
+        selection,
+        manager,
+        writer,
+        shutdown,
+        FIRST_BEAT_DEBOUNCE,
+    )
+    .await
+}
+
+async fn run_with_debounce<W, F>(
+    cli: &Cli,
+    selection: &Target,
+    mut manager: PushManager,
+    writer: &mut W,
+    shutdown: F,
+    first_beat_debounce: Duration,
+) -> anyhow::Result<()>
+where
+    W: io::Write,
+    F: Future<Output = io::Result<()>>,
+{
+    let listen_addr = manager.local_addr();
     let bulbs = resolve(cli, selection).await?;
     let subscriptions = subscribe(cli, &manager, bulbs).await?;
     let all = selection.all;
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
-    let (stop_tx, stop_rx) = watch::channel(false);
-    let mut workers = JoinSet::new();
+    let mut entries = BTreeMap::new();
 
-    for (label, subscription) in subscriptions {
-        workers.spawn(forward(
-            label,
-            subscription,
-            event_tx.clone(),
-            stop_rx.clone(),
-        ));
+    for (label, addr, subscription) in subscriptions {
+        let entry = spawn_entry(label.clone(), addr, subscription, event_tx.clone());
+        entries.insert(label, entry);
     }
-    drop(event_tx);
 
     tokio::pin!(shutdown);
     let mut previous = BTreeMap::new();
@@ -73,46 +118,176 @@ where
                 break signal.err().map(|error| anyhow::anyhow!(error).context("could not listen for Ctrl-C"));
             }
             event = event_rx.recv() => {
-                let Some((label, pilot)) = event else {
+                let Some(event) = event else {
                     break Some(anyhow::anyhow!("the push listener stopped"));
                 };
-                let handled = (|| -> anyhow::Result<()> {
-                    let timestamp = timestamp()?;
-                    let line = if cli.json {
-                        json_line(cli, all, &label, &timestamp, &pilot)?
-                    } else {
-                        human_line(all, &label, &timestamp, previous.get(&label), &pilot)?
-                    };
-                    writeln!(writer, "{line}")?;
-                    writer.flush()?;
-                    Ok(())
-                })();
-                if let Err(error) = handled {
-                    break Some(error);
+                match event {
+                    WatchedEvent::SyncPilot { label, pilot } => {
+                        let handled = (|| -> anyhow::Result<()> {
+                            let timestamp = timestamp()?;
+                            let line = if cli.json {
+                                json_line(cli, all, &label, &timestamp, &pilot)?
+                            } else {
+                                human_line(all, &label, &timestamp, previous.get(&label), &pilot)?
+                            };
+                            writeln!(writer, "{line}")?;
+                            writer.flush()?;
+                            Ok(())
+                        })();
+                        if let Err(error) = handled {
+                            break Some(error);
+                        }
+                        previous.insert(label, pilot);
+                    }
+                    WatchedEvent::FirstBeat { label, addr, mac } => {
+                        let now = Instant::now();
+                        let Some(entry) = entries.get(&label) else {
+                            continue;
+                        };
+                        // Real hardware sends `firstBeat` from an ephemeral source
+                        // port rather than 38899, so pair the observed IP with the
+                        // bulb's control port.
+                        let control_addr = SocketAddr::new(addr.ip(), entry.addr.port());
+                        let ip_changed = control_addr != entry.addr;
+                        let within_debounce = entry
+                            .last_first_beat
+                            .is_some_and(|prev| now.saturating_duration_since(prev) < first_beat_debounce);
+
+                        if within_debounce && !ip_changed {
+                            continue;
+                        }
+
+                        let previous_ip = ip_changed.then_some(entry.addr.ip());
+
+                        if ip_changed {
+                            let Some(old_entry) = entries.remove(&label) else {
+                                continue;
+                            };
+                            stop_entry(&label, old_entry).await;
+                            let subscription = match subscribe_or_rebind(
+                                &mut manager,
+                                listen_addr,
+                                &mac,
+                                control_addr,
+                            )
+                            .await
+                            {
+                                Ok(subscription) => subscription,
+                                Err(error) => break Some(error),
+                            };
+                            let mut new_entry = spawn_entry(
+                                label.clone(),
+                                control_addr,
+                                subscription,
+                                event_tx.clone(),
+                            );
+                            new_entry.last_first_beat = Some(now);
+                            entries.insert(label.clone(), new_entry);
+                        } else {
+                            if let Some(entry) = entries.get_mut(&label) {
+                                entry.last_first_beat = Some(now);
+                            }
+                            if let Err(error) = manager.refresh().await {
+                                tracing::warn!(%label, %error, "could not refresh push registration after firstBeat");
+                            }
+                        }
+
+                        previous.remove(&label);
+
+                        let handled = (|| -> anyhow::Result<()> {
+                            let timestamp = timestamp()?;
+                            let line = if cli.json {
+                                first_beat_json_line(
+                                    cli,
+                                    all,
+                                    &label,
+                                    &mac,
+                                    &timestamp,
+                                    control_addr.ip(),
+                                    previous_ip,
+                                )?
+                            } else {
+                                first_beat_human_line(
+                                    all,
+                                    &label,
+                                    &timestamp,
+                                    control_addr.ip(),
+                                    previous_ip,
+                                )
+                            };
+                            writeln!(writer, "{line}")?;
+                            writer.flush()?;
+                            Ok(())
+                        })();
+                        if let Err(error) = handled {
+                            break Some(error);
+                        }
+                    }
+                    WatchedEvent::WorkerStopped { label, error } => {
+                        if entries.contains_key(&label) {
+                            break Some(error.unwrap_or_else(|| {
+                                anyhow::anyhow!("push subscription for {label} stopped")
+                            }));
+                        }
+                    }
                 }
-                previous.insert(label, pilot);
-            }
-            joined = workers.join_next() => {
-                let failure = match joined {
-                    Some(Ok(Err(error))) => error,
-                    Some(Err(error)) => error.into(),
-                    Some(Ok(Ok(()))) | None => anyhow::anyhow!("the push listener stopped"),
-                };
-                break Some(failure);
             }
         }
     };
 
-    let _ = stop_tx.send(true);
-    while let Some(joined) = workers.join_next().await {
-        match joined {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::warn!(%error, "push subscription stopped during cleanup"),
-            Err(error) => tracing::warn!(%error, "push subscription task failed during cleanup"),
-        }
+    for (label, entry) in entries {
+        stop_entry(&label, entry).await;
     }
 
     failure.map_or(Ok(()), Err)
+}
+
+fn spawn_entry(
+    label: String,
+    addr: SocketAddr,
+    subscription: PushSubscription,
+    events: mpsc::UnboundedSender<WatchedEvent>,
+) -> WatchedEntry {
+    let (stop, stop_rx) = watch::channel(false);
+    let task = tokio::spawn(forward(label, subscription, events, stop_rx));
+    WatchedEntry {
+        addr,
+        last_first_beat: None,
+        stop,
+        task,
+    }
+}
+
+async fn stop_entry(label: &str, entry: WatchedEntry) {
+    let _ = entry.stop.send(true);
+    match entry.task.await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            tracing::warn!(%label, %error, "push subscription stopped during cleanup");
+        }
+        Err(error) => {
+            tracing::warn!(%label, %error, "push subscription task failed during cleanup");
+        }
+    }
+}
+
+async fn subscribe_or_rebind(
+    manager: &mut PushManager,
+    listen_addr: SocketAddr,
+    mac: &str,
+    target: SocketAddr,
+) -> anyhow::Result<PushSubscription> {
+    match manager.subscribe(mac, target).await {
+        Ok(subscription) => Ok(subscription),
+        Err(Error::PushUnavailable(PushUnavailable::ListenerStopped)) => {
+            *manager = bind(listen_addr).await?;
+            manager
+                .subscribe(mac, target)
+                .await
+                .with_context(|| format!("could not re-subscribe {mac} at {target}"))
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 async fn resolve(cli: &Cli, selection: &Target) -> anyhow::Result<Vec<target::Resolved>> {
@@ -135,7 +310,7 @@ async fn subscribe(
     cli: &Cli,
     manager: &PushManager,
     bulbs: Vec<target::Resolved>,
-) -> anyhow::Result<Vec<(String, PushSubscription)>> {
+) -> anyhow::Result<Vec<(String, SocketAddr, PushSubscription)>> {
     let mut subscriptions = Vec::with_capacity(bulbs.len());
     for bulb in bulbs {
         let mac = match bulb.mac {
@@ -154,7 +329,7 @@ async fn subscribe(
                 })?,
         };
         match manager.subscribe(&mac, bulb.addr).await {
-            Ok(subscription) => subscriptions.push((mac, subscription)),
+            Ok(subscription) => subscriptions.push((mac, bulb.addr, subscription)),
             Err(error) => {
                 cancel(subscriptions).await;
                 return Err(error.into());
@@ -164,8 +339,8 @@ async fn subscribe(
     Ok(subscriptions)
 }
 
-async fn cancel(subscriptions: Vec<(String, PushSubscription)>) {
-    for (mac, subscription) in subscriptions {
+async fn cancel(subscriptions: Vec<(String, SocketAddr, PushSubscription)>) {
+    for (mac, _addr, subscription) in subscriptions {
         if let Err(error) = subscription.cancel().await {
             tracing::warn!(%mac, %error, "could not unregister push subscription");
         }
@@ -175,9 +350,10 @@ async fn cancel(subscriptions: Vec<(String, PushSubscription)>) {
 async fn forward(
     label: String,
     mut subscription: PushSubscription,
-    events: mpsc::UnboundedSender<(String, Pilot)>,
+    events: mpsc::UnboundedSender<WatchedEvent>,
     mut stop: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
+    let mut unexpected_error = None;
     loop {
         tokio::select! {
             changed = stop.changed() => {
@@ -187,18 +363,38 @@ async fn forward(
             }
             event = subscription.recv() => match event {
                 Some(PushEvent::SyncPilot { pilot, .. }) => {
-                    if events.send((label.clone(), pilot)).is_err() {
+                    if events.send(WatchedEvent::SyncPilot {
+                        label: label.clone(),
+                        pilot,
+                    }).is_err() {
                         break;
                     }
                 }
-                Some(PushEvent::FirstBeat { .. }) => {}
-                None => anyhow::bail!("push subscription for {label} stopped"),
+                Some(PushEvent::FirstBeat { addr, mac }) => {
+                    if events.send(WatchedEvent::FirstBeat {
+                        label: label.clone(),
+                        addr,
+                        mac,
+                    }).is_err() {
+                        break;
+                    }
+                }
+                None => {
+                    unexpected_error = Some(anyhow::anyhow!("push subscription for {label} stopped"));
+                    break;
+                }
             }
         }
     }
 
     if let Err(error) = subscription.cancel().await {
         tracing::warn!(%label, %error, "could not unregister push subscription");
+    }
+    if let Some(error) = unexpected_error {
+        let _ = events.send(WatchedEvent::WorkerStopped {
+            label,
+            error: Some(error),
+        });
     }
     Ok(())
 }
@@ -260,6 +456,35 @@ fn json_line(
     .context("could not render a push update")
 }
 
+fn first_beat_json_line(
+    cli: &Cli,
+    all: bool,
+    label: &str,
+    mac: &str,
+    timestamp: &str,
+    ip: IpAddr,
+    previous_ip: Option<IpAddr>,
+) -> anyhow::Result<String> {
+    let mut result = Map::new();
+    result.insert("event".into(), json!("firstBeat"));
+    result.insert("mac".into(), json!(mac));
+    result.insert("ip".into(), json!(ip.to_string()));
+    if let Some(prev) = previous_ip {
+        result.insert("previous_ip".into(), json!(prev.to_string()));
+    }
+    result.insert("timestamp".into(), json!(timestamp));
+    if all {
+        result.insert("target".into(), json!(label));
+    }
+    serde_json::to_string(&json!({
+        "ok": true,
+        "command": "watch",
+        "target": cli.command.target(),
+        "result": result,
+    }))
+    .context("could not render a firstBeat event")
+}
+
 fn human_line(
     all: bool,
     label: &str,
@@ -287,6 +512,25 @@ fn human_line(
         changed.join("  ")
     });
     Ok(parts.join("  "))
+}
+
+fn first_beat_human_line(
+    all: bool,
+    label: &str,
+    timestamp: &str,
+    ip: IpAddr,
+    previous_ip: Option<IpAddr>,
+) -> String {
+    let mut parts = vec![timestamp.to_owned()];
+    if all {
+        parts.push(label.to_owned());
+    }
+    parts.push("event=firstBeat".to_owned());
+    parts.push(format!("ip={ip}"));
+    if let Some(prev) = previous_ip {
+        parts.push(format!("previous_ip={prev}"));
+    }
+    parts.join("  ")
 }
 
 fn pilot_map(pilot: &Pilot) -> anyhow::Result<Map<String, Value>> {
@@ -352,6 +596,16 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         panic!("watch did not unregister: {:?}", bulb.requests());
+    }
+
+    fn count_register_true(bulb: &MockBulb) -> usize {
+        bulb.requests()
+            .iter()
+            .filter_map(|raw| serde_json::from_str::<Value>(raw).ok())
+            .filter(|req| {
+                req["method"] == "registration" && req["params"]["register"] == Value::Bool(true)
+            })
+            .count()
     }
 
     #[tokio::test]
@@ -487,6 +741,186 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn first_beat_is_logged_debounced_and_refreshes_registration_immediately() {
+        let manager = PushManager::bind_to(loopback(0)).await.expect("bind push");
+        let listen_addr = manager.local_addr();
+        let bulb = MockBulb::builder()
+            .mac("9877d5230f0a")
+            .push_port(listen_addr.port())
+            .start()
+            .await;
+        let addr = bulb.addr().to_string();
+        let cli = Cli::try_parse_from(["wizlight", "--json", "watch", &addr]).expect("parse");
+
+        let shutdown = async {
+            wait_for_registration(&bulb).await;
+            let initial_regs = count_register_true(&bulb);
+
+            // Simulate a reboot losing the bulb's registration via register: false.
+            let sender = UdpSocket::bind(loopback(0)).await.expect("ephemeral sock");
+            assert_ne!(sender.local_addr().unwrap().port(), bulb.port());
+            let unregister = json!({
+                "method": "registration",
+                "params": {
+                    "phoneMac": "AAAAAAAAAAAA",
+                    "register": false,
+                    "phoneIp": "127.0.0.1",
+                    "id": "1"
+                }
+            })
+            .to_string();
+            sender
+                .send_to(unregister.as_bytes(), bulb.addr())
+                .await
+                .expect("clear push registration");
+            for _ in 0..50 {
+                if bulb.push_target().is_none() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(
+                bulb.push_target().is_none(),
+                "registration should be cleared"
+            );
+
+            // Fire a burst of three `firstBeat` datagrams from an ephemeral port.
+            let first_beat = json!({
+                "method": "firstBeat",
+                "env": "pro",
+                "params": {
+                    "mac": bulb.mac(),
+                    "homeId": 19328771,
+                    "fwVersion": "1.38.0",
+                    "matterVersion": "v1.0",
+                    "productId": 8871
+                }
+            })
+            .to_string();
+            for _ in 0..3 {
+                sender
+                    .send_to(first_beat.as_bytes(), listen_addr)
+                    .await
+                    .expect("send firstBeat");
+            }
+
+            // Watch must re-register immediately (without waiting for the 20 s keepalive).
+            wait_for_registration(&bulb).await;
+            assert!(
+                count_register_true(&bulb) > initial_regs,
+                "expected immediate push refresh after firstBeat"
+            );
+
+            // Confirm syncPilot resumes immediately after refresh.
+            let handle = Bulb::connect_to(bulb.addr()).await.expect("connect");
+            handle
+                .set_pilot(&crate::PilotBuilder::new().dimming(crate::Dimming::new(33).unwrap()))
+                .await
+                .expect("change state after reboot");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            // After the debounce window expires, a new reboot burst is logged again.
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            sender
+                .send_to(first_beat.as_bytes(), listen_addr)
+                .await
+                .expect("send post-debounce firstBeat");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Ok(())
+        };
+
+        let mut output = Vec::new();
+        run_with_debounce(
+            &cli,
+            selection(&cli),
+            manager,
+            &mut output,
+            shutdown,
+            Duration::from_millis(120),
+        )
+        .await
+        .expect("watch succeeds");
+
+        let output = String::from_utf8(output).expect("utf-8");
+        let lines: Vec<Value> = output
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("ndjson"))
+            .collect();
+        let first_beats: Vec<&Value> = lines
+            .iter()
+            .filter(|line| line["result"]["event"] == "firstBeat")
+            .collect();
+        assert_eq!(
+            first_beats.len(),
+            2,
+            "3-packet burst must debounce to 1 event, plus 1 after window: {output}"
+        );
+        assert_eq!(first_beats[0]["result"]["mac"], bulb.mac());
+        assert_eq!(first_beats[0]["result"]["ip"], "127.0.0.1");
+        assert!(
+            lines.iter().any(|line| line["result"]["dimming"] == 33),
+            "syncPilot should resume immediately after firstBeat refresh: {output}"
+        );
+    }
+
+    #[tokio::test]
+    async fn subscribe_or_rebind_recovers_after_cancelling_sole_subscription() {
+        let mut manager = PushManager::bind_to(loopback(0)).await.expect("bind push");
+        let listen_addr = manager.local_addr();
+        let first_bulb = MockBulb::builder()
+            .mac("9877d5230f0a")
+            .push_port(listen_addr.port())
+            .start()
+            .await;
+        let moved_bulb = MockBulb::builder()
+            .mac("9877d5230f0a")
+            .push_port(listen_addr.port())
+            .start()
+            .await;
+
+        let sub = manager
+            .subscribe(first_bulb.mac(), first_bulb.addr())
+            .await
+            .expect("initial subscribe");
+        wait_for_registration(&first_bulb).await;
+
+        // Dropping/cancelling the only subscription stops PushManager's listener;
+        // subscribe_or_rebind must transparently re-bind the same port and subscribe
+        // the bulb's new address.
+        sub.cancel().await.expect("cancel initial subscription");
+
+        let mut moved_sub = subscribe_or_rebind(
+            &mut manager,
+            listen_addr,
+            moved_bulb.mac(),
+            moved_bulb.addr(),
+        )
+        .await
+        .expect("rebind and resubscribe");
+        wait_for_registration(&moved_bulb).await;
+
+        let handle = Bulb::connect_to(moved_bulb.addr()).await.expect("connect");
+        handle
+            .set_pilot(&crate::PilotBuilder::new().dimming(crate::Dimming::new(77).unwrap()))
+            .await
+            .expect("set state on moved bulb");
+
+        let mut saw_update = false;
+        for _ in 0..5 {
+            if let Ok(Some(PushEvent::SyncPilot { pilot, .. })) =
+                tokio::time::timeout(Duration::from_millis(200), moved_sub.recv()).await
+            {
+                if pilot.dimming == Some(77) {
+                    saw_update = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_update, "expected syncPilot from re-subscribed bulb");
+        moved_sub.cancel().await.expect("cleanup");
+    }
+
     #[test]
     fn timestamps_are_utc_rfc3339_across_a_leap_day() {
         assert_eq!(
@@ -523,6 +957,61 @@ mod tests {
             "timestamp": "2026-09-14T12:00:00Z"
           },
           "target": null
+        }
+        "#);
+    }
+
+    #[test]
+    fn first_beat_human_and_json_renderings_match_snapshots() {
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 168, 0, 6));
+        let prev = IpAddr::V4(Ipv4Addr::new(192, 168, 0, 5));
+
+        let single =
+            first_beat_human_line(false, "9877d5230f0a", "2026-12-17T10:57:25.508Z", ip, None);
+        let moved = first_beat_human_line(
+            false,
+            "9877d5230f0a",
+            "2026-12-17T10:57:25.508Z",
+            ip,
+            Some(prev),
+        );
+        let all = first_beat_human_line(true, "9877d5230f0a", "2026-12-17T10:57:25.508Z", ip, None);
+
+        insta::assert_snapshot!(
+            [single, moved, all].join("\n"),
+            @r"
+        2026-12-17T10:57:25.508Z  event=firstBeat  ip=192.168.0.6
+        2026-12-17T10:57:25.508Z  event=firstBeat  ip=192.168.0.6  previous_ip=192.168.0.5
+        2026-12-17T10:57:25.508Z  9877d5230f0a  event=firstBeat  ip=192.168.0.6
+        "
+        );
+
+        let cli = Cli::try_parse_from(["wizlight", "--json", "watch", "9877d5230f0a"]).unwrap();
+        let json_moved: Value = serde_json::from_str(
+            &first_beat_json_line(
+                &cli,
+                false,
+                "9877d5230f0a",
+                "9877d5230f0a",
+                "2026-12-17T10:57:25.508Z",
+                ip,
+                Some(prev),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        insta::assert_json_snapshot!(json_moved, @r#"
+        {
+          "command": "watch",
+          "ok": true,
+          "result": {
+            "event": "firstBeat",
+            "ip": "192.168.0.6",
+            "mac": "9877d5230f0a",
+            "previous_ip": "192.168.0.5",
+            "timestamp": "2026-12-17T10:57:25.508Z"
+          },
+          "target": "9877d5230f0a"
         }
         "#);
     }
