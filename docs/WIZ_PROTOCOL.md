@@ -368,8 +368,14 @@ keepalive. Send the same packet with `register: false` to unsubscribe.
 
 The bulb sends unsolicited messages including:
 
-- `syncPilot`, carrying a MAC and pilot state;
-- `firstBeat`, announcing a bulb after boot or reconnect;
+- `syncPilot`, carrying a MAC and pilot state (including periodic ~5 s
+  `"src": "hb"` heartbeats while registered);
+- `firstBeat`, announcing a bulb after boot or reconnect — **measured on
+  `ESP25_SHRGB_01` fw 1.38.0:** emitted to UDP `:38900` with **no prior
+  registration**, carrying `mac`, `homeId`, `fwVersion`, `matterVersion`, and
+  `productId`, repeating every ~5 s for ~30 s from an **ephemeral source port**
+  (not `38899`). Callers should pair `addr.ip()` with port `38899` and debounce
+  repeats across the boot burst;
 - literal `test` datagrams, which should be ignored.
 
 One process-wide listener routes events by normalized MAC into bounded
