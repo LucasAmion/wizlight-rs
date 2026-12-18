@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- CLI `wizlight watch`: log cold-boot/reconnect `firstBeat` events in both human
+  and `--json` output (debounced across the ~30 s / 5 s boot burst), and
+  immediately refresh push registration (or re-subscribe if the bulb moved IPs
+  over DHCP, pairing `addr.ip()` with the control port rather than the ephemeral
+  `firstBeat` source port) so `syncPilot` resumes without waiting for the 20 s
+  keepalive.
+
 ## [0.1.2] — 2026-12-16
 
 ### Added
