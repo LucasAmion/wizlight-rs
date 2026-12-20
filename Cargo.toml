@@ -19,7 +19,6 @@ exclude = [
     "scripts/",
 ]
 repository = "https://github.com/LucasAmion/wizlight-rs"
-homepage = "https://github.com/LucasAmion/wizlight-rs"
 documentation = "https://docs.rs/wizlight"
 keywords = ["wiz", "philips", "smart-home", "iot", "led"]
 categories = [
